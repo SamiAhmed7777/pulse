@@ -1,0 +1,4 @@
+Blood 0.0.27 (b574eb11)
+Workspace check: passed.
+VM tests: 3 for Pulse, part of a six-project suite.
+Tests use deterministic local inputs; no live service or native executable acceptance.

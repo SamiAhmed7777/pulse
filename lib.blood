@@ -1,0 +1,75 @@
+namespace pulse
+@derive(Copy, Eq, Show)
+pub enum Status { Unknown, Healthy, Incident }
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidPolicy, StaleObservation }
+@derive(Copy, Eq, Show)
+pub enum Event { None, Opened, Recovered }
+@derive(Copy)
+pub struct Monitor {
+    threshold: u64
+    recovery: u64
+    bad: u64
+    good: u64
+    last: Option<u64>
+    status: Status
+    incidents: u64
+}
+pub fn new_monitor(failures: u64, successes: u64) -> Monitor fails { Error } {
+    if failures == 0 || successes == 0 || failures > 100 || successes > 100 { fail .InvalidPolicy }
+    Monitor { threshold: failures, recovery: successes, bad: 0, good: 0, last: .None, status: .Unknown, incidents: 0 }
+}
+pub fn status(m: Monitor) -> Status { m.status }
+pub fn incident_count(m: Monitor) -> u64 { m.incidents }
+pub fn observe(mut m: Monitor, timestamp: u64, healthy: bool) -> Event fails { Error } {
+    if m.last is .Some(t) { if timestamp <= t { fail .StaleObservation } }
+    m.last = .Some(timestamp)
+    if healthy {
+        m.bad = 0
+        if m.good < m.recovery { m.good += 1 }
+        if m.good == m.recovery && m.status != .Healthy {
+            let was = m.status
+            m.status = .Healthy
+            if was == .Incident { return .Recovered }
+        }
+    } else {
+        m.good = 0
+        if m.bad < m.threshold { m.bad += 1 }
+        if m.bad == m.threshold && m.status != .Incident {
+            m.status = .Incident
+            if m.incidents < std.u64.MAX { m.incidents += 1 }
+            return .Opened
+        }
+    }
+    .None
+}
+test "incident threshold, recovery and no duplicate alerts" {
+    let m = new_monitor(2, 2)?
+    assert observe(mut m, 1, true)? == .None
+    assert status(m) == .Unknown
+    assert observe(mut m, 2, true)? == .None
+    assert status(m) == .Healthy
+    assert observe(mut m, 3, false)? == .None
+    assert observe(mut m, 4, false)? == .Opened
+    assert observe(mut m, 5, false)? == .None
+    assert observe(mut m, 6, true)? == .None
+    assert observe(mut m, 7, true)? == .Recovered
+    assert status(m) == .Healthy && incident_count(m) == 1
+}
+test "stale observations are rejected without state changes" {
+    let m = new_monitor(1, 1)?
+    assert observe(mut m, 10, false)? == .Opened
+    assert (try observe(mut m, 10, true)).is_err()
+    assert (try observe(mut m, 9, true)).is_err()
+    assert status(m) == .Incident
+    assert observe(mut m, 11, true)? == .Recovered
+}
+test "intermittent failures reset streaks" {
+    let m = new_monitor(2, 1)?
+    assert observe(mut m, 0, true)? == .None
+    assert observe(mut m, 1, false)? == .None
+    assert observe(mut m, 2, true)? == .None
+    assert observe(mut m, 3, false)? == .None
+    assert status(m) == .Healthy
+    assert (try new_monitor(0, 1)).is_err()
+}
