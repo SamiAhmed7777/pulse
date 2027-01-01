@@ -73,3 +73,120 @@ test "intermittent failures reset streaks" {
     assert status(m) == .Healthy
     assert (try new_monitor(0, 1)).is_err()
 }
+
+
+// Pulse-specific checkpoint; Heritage owns the versioned storage and
+// integrity/recovery layer. This is not authentication of a host or probe.
+@derive(Copy, Eq, Show)
+pub enum CheckpointError { InvalidState, Limit }
+@derive(std.Json)
+pub struct Snapshot {
+    pub schema: u64
+    pub threshold: u64
+    pub recovery: u64
+    pub bad: u64
+    pub good: u64
+    pub has_last: bool
+    pub last: u64
+    pub status: str
+    pub incidents: u64
+}
+pub const MAX_MONITOR_CHECKPOINT: u64 = 4096
+pub fn checkpoint(m: Monitor) -> str {
+    let name = match m.status { .Unknown => "unknown", .Healthy => "healthy", .Incident => "incident" }
+    let timestamp = match m.last { .Some(t) => t, .None => 0u64 }
+    std.json.encode(Snapshot {schema:1,threshold:m.threshold,recovery:m.recovery,bad:m.bad,good:m.good,
+        has_last:m.last.is_some(),last:timestamp,status:name,incidents:m.incidents})
+}
+pub fn reopen(data: str) -> Monitor fails { CheckpointError, Error } {
+    if data.len() > MAX_MONITOR_CHECKPOINT { fail CheckpointError.Limit }
+    let s = std.json.decode<Snapshot>(data) ?? fail CheckpointError.InvalidState
+    if s.schema != 1 { fail CheckpointError.InvalidState }
+    let m = new_monitor(s.threshold,s.recovery)?
+    let state: Status = match s.status {
+        "unknown" => .Unknown, "healthy" => .Healthy, "incident" => .Incident,
+        _ => fail CheckpointError.InvalidState,
+    }
+    if s.bad > s.threshold || s.good > s.recovery || s.bad > 0 && s.good > 0 { fail CheckpointError.InvalidState }
+    if !s.has_last {
+        if s.last != 0 || s.bad != 0 || s.good != 0 || s.incidents != 0 || state != .Unknown { fail CheckpointError.InvalidState }
+        return m
+    }
+    if s.bad == 0 && s.good == 0 { fail CheckpointError.InvalidState }
+    // Reject impossible states rather than silently normalize them into
+    // a healthy status or trigger false recovery after restart.
+    match state {
+        .Unknown => { if s.incidents != 0 || s.bad >= s.threshold || s.good >= s.recovery { fail CheckpointError.InvalidState } },
+        .Healthy => { if s.bad >= s.threshold { fail CheckpointError.InvalidState } },
+        .Incident => { if s.incidents == 0 || s.good >= s.recovery { fail CheckpointError.InvalidState } },
+    }
+    m.bad = s.bad
+    m.good = s.good
+    m.last = .Some(s.last)
+    m.status = state
+    m.incidents = s.incidents
+    m
+}
+pub fn backup(m: Monitor,mut vault: heritage.Vault,path: str,expected: u64) -> heritage.Record fails { heritage.Error } {
+    let data = checkpoint(m)
+    heritage.put(mut vault,path,std.bytes.of_str(data),expected)?
+}
+pub fn open_backup(vault: heritage.Vault,path: str,revision: u64) -> Monitor fails { CheckpointError, Error, heritage.Error } {
+    let data = heritage.read_version(vault,path,revision)?
+    let text = std.text.from_utf8_slice(data) ?? fail CheckpointError.InvalidState
+    reopen(text)?
+}
+test "restart preserves partial failure streak and rejects non-monotonic sample" {
+    let m = new_monitor(2,1)?
+    assert observe(mut m,10,true)? == .None
+    assert observe(mut m,11,false)? == .None
+    let restored = reopen(checkpoint(m))?
+    assert status(restored) == .Healthy
+    assert (try observe(mut restored,11,false)).is_err()
+    assert observe(mut restored,12,false)? == .Opened
+    assert incident_count(restored) == 1
+}
+test "restart during incident never duplicates open and carries recovery streak" {
+    let m = new_monitor(1,2)?
+    assert observe(mut m,1,false)? == .Opened
+    let r = reopen(checkpoint(m))?
+    assert observe(mut r,2,false)? == .None
+    assert observe(mut r,3,true)? == .None
+    let r2 = reopen(checkpoint(r))?
+    assert observe(mut r2,4,true)? == .Recovered
+    assert status(r2) == .Healthy && incident_count(r2) == 1
+}
+test "invalid schema and impossible streaks rejected" {
+    let m = new_monitor(2,2)?
+    let s = std.json.decode<Snapshot>(checkpoint(m))?
+    s.schema = 2
+    assert (try reopen(std.json.encode(s))).is_err()
+    s.schema = 1
+    s.has_last = true
+    s.bad = 2
+    assert (try reopen(std.json.encode(s))).is_err()
+    s.status = "incident"
+    assert (try reopen(std.json.encode(s))).is_err()
+    s.incidents = 1
+    s.good = 1
+    assert (try reopen(std.json.encode(s))).is_err()
+    assert (try reopen("not json")).is_err()
+}
+test "Heritage checkpoint preserves monitor backup revisions" {
+    let v = heritage.new_vault()
+    let m = new_monitor(1,1)?
+    observe(mut m,1,false)?
+    assert backup(m,mut v,"monitor.json",0)?.version == 1
+    observe(mut m,2,true)?
+    assert backup(m,mut v,"monitor.json",1)?.version == 2
+    assert (try backup(m,mut v,"monitor.json",1)).is_err()
+    let recovered = heritage.reopen(heritage.checkpoint(v))?
+    let old = open_backup(recovered,"monitor.json",1)?
+    let recent = open_backup(recovered,"monitor.json",2)?
+    assert status(old) == .Incident
+    assert status(recent) == .Healthy
+    assert incident_count(recent) == 1
+    assert (try observe(mut recent,2,false)).is_err()
+    assert observe(mut recent,3,false)? == .Opened
+    assert incident_count(recent) == 2
+}
